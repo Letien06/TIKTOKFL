@@ -1,4 +1,3 @@
-fl.py
 __pycache__/
 *.sqlite*
 *.json

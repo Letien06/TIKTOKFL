@@ -40,5 +40,4 @@ if ! systemctl is-active --quiet nhip || ! curl -fsS --max-time 5 http://127.0.0
  journalctl -u nhip -n 12 --no-pager
  exit 1
 fi
-echo 'OK - Mo http://127.0.0.1:8765 trong Chrome. Giu cua so nay khi xem web.'
-read -r -p "Nhan Enter de dong ket noi xem web. Lich van chay tren VPS." || true
+echo 'OK - Nhip dang chay tren VPS. Mo SSH tunnel tu PC de truy cap http://127.0.0.1:8765'

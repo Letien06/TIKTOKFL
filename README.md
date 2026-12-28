@@ -4,17 +4,24 @@ Web tiếng Việt chạy trên Ubuntu với Python 3.10+, SQLite và systemd. N
 
 ## Cài đặt
 
-Repo chỉ chứa bảng điều khiển và bộ lập lịch. Cần bản fl.py tương thích của bạn để cung cấp Tik, LeofameTik và các hàm xử lý phản hồi mà worker.py dùng. Chỉ dùng mã đã kiểm tra và được phép sử dụng. Tệp fl.py và gói cài đặt chứa nó được loại khỏi Git.
-
-Trong thư mục repo trên máy cá nhân, chạy các lệnh sau khi thay PORT, HOST và đường dẫn bằng giá trị thực. Kiểm tra khóa SSH của máy chủ trước khi đăng nhập.
+Repo riêng tư đã bao gồm fl.py gốc. Trên VPS Ubuntu, dùng tài khoản root và token GitHub chỉ đọc nội dung của repo này. Dán token khi Git hỏi mật khẩu. Không ghi token trong URL hoặc lịch sử lệnh.
 
 ~~~sh
-python pack.py "/path/to/fl.py"
-scp -P PORT nhip.tar.gz root@HOST:/root/
-ssh -t -p PORT -L 127.0.0.1:8765:127.0.0.1:8765 root@HOST "mkdir -p /root/nhip-src && cd /root/nhip-src && tar xzf /root/nhip.tar.gz && bash install.sh"
+cd /root &&
+git -c credential.helper= clone https://Letien06@github.com/Letien06/TIKTOKFL.git &&
+cd TIKTOKFL &&
+bash install.sh
 ~~~
 
-VPS cần python3-venv, curl và systemd. Trình cài đặt tạo môi trường riêng ở /opt/nhip và dịch vụ nhip. Mở http://127.0.0.1:8765 khi kết nối SSH đang hoạt động. Đóng kết nối vẫn giữ lịch trên VPS. Lần sau mở lại bằng lệnh sau.
+Cập nhật khi đã cài từ repo
+
+~~~sh
+cd /root/TIKTOKFL &&
+git -c credential.helper= pull --ff-only &&
+bash install.sh
+~~~
+
+VPS cần python3-venv, curl và systemd. Trình cài đặt tạo môi trường riêng ở /opt/nhip và dịch vụ nhip. Mở http://127.0.0.1:8765 khi kết nối SSH đang hoạt động. Đóng kết nối vẫn giữ lịch trên VPS. Mở đường hầm từ máy cá nhân bằng lệnh sau, thay PORT và HOST theo thông tin VPS.
 
 ~~~sh
 ssh -N -p PORT -L 127.0.0.1:8765:127.0.0.1:8765 root@HOST
