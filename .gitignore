@@ -1,0 +1,12 @@
+fl.py
+__pycache__/
+*.sqlite*
+*.json
+*.log
+*.csv
+*.txt
+.env*
+*.cmd
+*.gz
+*.zip
+.venv/

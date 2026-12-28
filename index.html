@@ -1,0 +1,52 @@
+<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nhịp • Lịch TikTok</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0e1117;color:#f1f5fa;font:15px/1.55 "Segoe UI",system-ui,sans-serif}main{max-width:1140px;margin:auto;padding:0 24px 60px}nav,header,.line,.actions{display:flex;align-items:center;gap:12px;justify-content:space-between}nav{border-bottom:1px solid #29303c;padding:22px 0}strong{font-size:20px;letter-spacing:-.6px}svg{vertical-align:middle;margin-right:8px}header{margin:36px 0 22px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:18px;margin-bottom:14px}p,small,label,time{color:#a4afc2;font-size:14px}small{display:block}section{background:#171c25;border:1px solid #2c3341;border-radius:16px;padding:22px;margin-bottom:18px}article{display:grid;grid-template-columns:340px 1fr;gap:18px;align-items:start}textarea,select,button{font:inherit;padding:10px 12px;color:inherit;border-radius:9px;background:#10151e;border:1px solid #343e50}textarea,select{width:100%;margin:7px 0 10px}textarea{resize:vertical}button{cursor:pointer;font-weight:600;font-size:13px;white-space:nowrap}button:hover{border-color:#60dfc2}button:disabled{opacity:.55}button.primary{background:#69ebc7;color:#082b24;border:none;width:100%;font-size:15px;margin-top:16px;padding:12px}#conn,.green,output{color:#72eac9}output{display:block;margin-top:10px;font-size:14px}.row{display:grid;grid-template-columns:minmax(0,1fr) 118px auto;align-items:center;gap:12px;padding:16px 0;border-top:1px solid #2b3341;overflow-wrap:anywhere}.row button{padding:7px 10px}.actions{gap:6px}.red{color:#ffa397}.clock{font:16px monospace;color:#a6bbff}.empty{text-align:center;padding:55px 5px;border:1px dashed #364256;border-radius:12px}.log{padding:10px 0;display:grid;grid-template-columns:90px 1fr 2fr;gap:8px;border-top:1px solid #283140;font-size:14px;overflow-wrap:anywhere}#logs{max-height:290px;overflow:auto}#summary{font-size:14px;color:#adbfff}label{display:block}#conn{font-size:13px}b{font-weight:600}@media(max-width:860px){article{grid-template-columns:1fr;gap:0}main{padding:0 14px 36px}section{padding:16px}header{align-items:start;flex-direction:column;margin:20px 0}h1{font-size:26px}.row{grid-template-columns:1fr auto}.actions{grid-column:1/-1;justify-content:start}.log{grid-template-columns:72px 1fr}.log span{grid-column:2}}
+</style><main>
+<nav><strong><svg width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="10" fill="#69ebc7"/><path d="M5 17h6l4-10 4 18 3-8h5" fill="none" stroke="#10372f" stroke-width="2.5" stroke-linejoin="round"/></svg>Nhịp</strong><span id="conn">Đang kết nối…</span></nav>
+<header><div><h1>Lịch chạy TikTok</h1><p>Chế độ Follow · Tối đa 2 ID cùng lúc</p></div><span id="summary"></span></header>
+<article><section><h2>Thêm vào lịch</h2><form id="form">
+<label>ID hoặc liên kết hồ sơ<textarea required id="ids" rows="5" placeholder="@ten_thu_nhat&#10;@ten_thu_hai, ten_thu_ba"></textarea></label>
+<small>Phân cách bằng dấu phẩy, khoảng trắng hoặc xuống dòng. ID trùng sẽ được bỏ qua.</small><br>
+<label>Dịch vụ<select id="provider"><option value="tikfollowers">TikFollowers</option><option value="tikfames">TikFames</option><option value="leofame">Leofame · có thể chờ 20 giờ</option></select></label>
+<small>ID được gửi đến dịch vụ đã chọn. Mỗi lượt cách nhau ít nhất 15 phút hoặc lâu hơn theo yêu cầu của dịch vụ.</small>
+<button class="primary" id="add">＋ Thêm và chạy</button></form><output id="notice" aria-live="polite"></output></section>
+<section><h2>Danh sách ID</h2><div id="jobs"></div></section></article>
+<section><div class="line"><h2>Nhật ký gần đây</h2><small>Giờ trên thiết bị</small></div><div id="logs"></div></section>
+<p>Đóng trang vẫn giữ lịch trên VPS. API xác nhận tiếp nhận yêu cầu chưa đảm bảo số người theo dõi thực tế tăng.</p></main>
+<script>
+const $=id=>document.getElementById(id)
+function elem(tag,txt='',cls=''){let el=document.createElement(tag);el.textContent=txt;el.className=cls;return el}
+let offset=0,prev='',seq=0
+function tick(){document.querySelectorAll('[data-due]').forEach(el=>{let s=Math.max(0,Math.ceil(+el.dataset.due-offset-Date.now()/1000));el.textContent=s?[Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':'):'Xếp hàng'})}
+function render(data){
+ offset=data.now-Date.now()/1000
+ let key=JSON.stringify([data.jobs,data.logs]);if(key===prev)return;prev=key
+ let a=data.jobs
+ $('summary').textContent=a.length+' ID  ·  '+a.filter(x=>x.busy).length+' đang chạy  ·  '+a.filter(x=>!x.enabled).length+' tạm dừng'
+ $('jobs').replaceChildren()
+ if(!a.length)$('jobs').append(elem('div','Chưa có ID. Thêm danh sách để bắt đầu.','empty'))
+ for(let x of a){
+ let line=elem('div','','row'),text=elem('div'),state=elem('div'),buttons=elem('div','','actions')
+ text.append(elem('b','@'+x.name),elem('small',x.provider+' · '+x.runs+' lượt'),elem('small',x.note))
+ if(x.busy) state.append(elem('span',x.enabled?'Đang chạy':'Đang dừng','green'))
+ else if(!x.enabled){
+ let verify=x.note.includes('xác minh')
+ state.append(elem('small',verify?'Cần xác minh':'Tạm dừng',verify?'red':''))
+ if(verify) text.append(elem('small','Kiểm tra quyền truy cập trên dịch vụ. Tiếp tục chỉ bật lại lịch.'))
+ }
+ else{let t=elem('span','','clock');t.dataset.due=x.due;state.append(elem('small','Lượt tiếp'),t)}
+ let pause=elem('button',x.enabled?'Tạm dừng':'Tiếp tục'),del=elem('button','Xóa','red')
+ pause.onclick=()=>send({op:x.enabled?'pause':'resume',name:x.name})
+ del.onclick=()=>{if(confirm('Xóa @'+x.name+' khỏi lịch?'))send({op:'delete',name:x.name})}
+ del.disabled=!!x.busy;buttons.append(pause,del);line.append(text,state,buttons);$('jobs').append(line)
+ }
+ tick();$('logs').replaceChildren()
+ if(!data.logs.length)$('logs').append(elem('small','Các lượt chạy sẽ xuất hiện ở đây.'))
+ for(let x of data.logs){let l=elem('div','','log');l.append(elem('time',new Date(x.ts*1000).toLocaleTimeString('vi-VN')),elem('b',x.name),elem('span',x.note));$('logs').append(l)}
+}
+async function sync(){let n=++seq;try{let r=await fetch('/api',{cache:'no-store'});if(!r.ok)throw Error();let data=await r.json();if(n!==seq)return;render(data);$('conn').textContent='●  VPS đã kết nối';$('conn').style.color=''}catch{if(n===seq){$('conn').textContent='●  Mất kết nối · kiểm tra SSH';$('conn').style.color='#ffa397'}}}
+async function send(data){try{let r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Panel':'1'},body:JSON.stringify(data)});$('notice').textContent=(await r.json()).message;$('notice').className=r.ok?'':'red';if(r.ok&&data.op==='add')$('ids').value='';await sync()}catch{$('notice').textContent='Chưa xác nhận thao tác. Kiểm tra kết nối SSH.'}}
+$('form').onsubmit=async e=>{e.preventDefault();$('add').disabled=true;await send({op:'add',ids:$('ids').value,provider:$('provider').value});$('add').disabled=false}
+sync();setInterval(sync,3000);setInterval(tick,1000)
+</script></html>
