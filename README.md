@@ -1,5 +1,7 @@
 # Nhịp · Lịch TikTok cá nhân
 
+ID mới chỉ dùng TikFollowers. Nút Xác minh mở trang TikFollowers trong cửa sổ hoặc tab riêng vì dịch vụ chặn nhúng chéo nguồn. Các lịch đã có vẫn được giữ.
+
 Web tiếng Việt chạy trên Ubuntu với Python 3.10+, SQLite và systemd. Nhập nhiều username hoặc đường dẫn hồ sơ, cách nhau bằng khoảng trắng, dấu phẩy hoặc xuống dòng. Tối đa 100 ID và 2 lượt đồng thời. Mỗi lượt cách nhau ít nhất 15 phút, có thể lâu hơn theo yêu cầu từ dịch vụ.
 
 ## Cài đặt

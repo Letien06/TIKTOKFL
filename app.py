@@ -35,7 +35,7 @@ def change(data):
     with database() as c:
         if op=='add':
             p=data['provider']
-            if p not in ('tikfollowers','tikfames','leofame'): raise ValueError('Dịch vụ không hợp lệ')
+            if p != 'tikfollowers': raise ValueError('Dịch vụ không hợp lệ')
             names=[]
             for s in re.split(r'[,;\s]+',data['ids'].strip().lower()):
                 if not s: continue
@@ -100,7 +100,7 @@ class Web(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type',('text/html' if html else 'application/json')+'; charset=utf-8')
         self.send_header('Cache-Control','no-store')
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src https://leofame.com https://www.leofame.com; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
         self.send_header('Content-Length',str(len(body)))
         self.end_headers()
         self.wfile.write(body)
