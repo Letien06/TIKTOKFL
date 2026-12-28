@@ -11,6 +11,17 @@ dialog::backdrop{background:#050710c9}
 .case a{display:block;text-align:center;text-decoration:none;background:#69ebc7;color:#0c2520;font-weight:650;border-radius:10px;padding:10px;margin-top:10px}
 .case button{margin-top:9px;width:100%}
 dialog h2{margin:0}dialog p{margin-top:10px}dialog .line{position:sticky;top:-24px;background:#171c25;padding:10px 0}
+
+#manual{width:min(1060px,97vw);padding:18px;max-height:96dvh}
+#manual .line{top:-18px;flex-wrap:wrap}
+#manual iframe{display:block;border:0;border-radius:10px;width:100%;height:60vh;background:white}
+#manual .actions{justify-content:flex-start;flex-wrap:wrap;margin:14px 0}
+#manual a{color:#78dfcb;font-size:14px}
+#manual h2{overflow-wrap:anywhere}
+#manual .primary,.case .primary{width:auto;padding:10px 14px;margin:0}
+.case .primary{width:100%;margin-top:10px}
+#manual .warning{display:block;padding:10px 14px;border-radius:10px}
+#manual p{margin:8px 0}
 </style><main>
 <nav><strong><svg width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="10" fill="#69ebc7"/><path d="M5 17h6l4-10 4 18 3-8h5" fill="none" stroke="#10372f" stroke-width="2.5" stroke-linejoin="round"/></svg>Nhịp</strong><span id="conn">Đang kết nối…</span></nav>
 <header><div><h1>Lịch chạy TikTok</h1><p>Chế độ Follow · Tối đa 2 ID cùng lúc</p></div><span id="summary"></span></header>
@@ -20,6 +31,15 @@ dialog h2{margin:0}dialog p{margin-top:10px}dialog .line{position:sticky;top:-24
 <p>Các ID dưới đây đã tạm dừng. Mở trang dịch vụ, nhập ID và hoàn tất lượt này tại đó nếu trang cho phép.</p>
 <p>Phiên trình duyệt tách biệt với VPS. Bật lại lịch chỉ cho phép VPS thử ở lượt kế tiếp. Bạn có thể phải xác minh lại.</p>
 <div id="cases"></div></dialog>
+<dialog id="manual" aria-labelledby="manualTitle">
+<div class="line"><h2 id="manualTitle"></h2><button id="manualClose">Đóng</button></div>
+<small id="manualHost"></small>
+<div class="actions"><button id="manualCopy">Sao chép ID</button><a id="outside" rel="noopener noreferrer" target="_blank">Mở trong tab riêng ↗</a></div>
+<div id="viewport"></div>
+<p id="hint" role="status"></p>
+<p>Nhập ID trên trang dịch vụ và xác minh nếu được yêu cầu. Nhịp không đọc CAPTCHA hay cookie. Kết quả trong trình duyệt không chuyển sang phiên VPS.</p>
+<div class="actions"><button id="manualResume" class="primary">Bật lại lịch</button><small id="manualResult" aria-live="polite"></small></div>
+</dialog>
 <article><section><h2>Thêm vào lịch</h2><form id="form">
 <label>ID hoặc liên kết hồ sơ<textarea required id="ids" rows="5" placeholder="@ten_thu_nhat&#10;@ten_thu_hai, ten_thu_ba"></textarea></label>
 <small>Phân cách bằng dấu phẩy, khoảng trắng hoặc xuống dòng. ID trùng sẽ được bỏ qua.</small><br>
@@ -39,10 +59,57 @@ const pages={
 }
 const isBlocked=x=>!x.enabled&&!x.busy&&/xác minh|từ chối truy cập|chặn truy cập/i.test(x.note)
 const review=$('review')
+const manual=$('manual')
+let active=null
+$('manualClose').onclick=()=>manual.close()
+manual.onclose=()=>{active=null;$('viewport').replaceChildren()}
+function openManual(x){
+ const url=pages[x.provider]
+ if(!url||!Object.hasOwn(pages,x.provider))return
+ active=x
+ $('manualTitle').textContent='Xác minh thủ công · @'+x.name
+ $('manualHost').textContent=new URL(url).hostname
+ $('outside').href=url
+ $('manualResult').textContent=''
+ $('manualResume').disabled=!!(x.enabled||x.busy)
+ if(x.enabled||x.busy)$('manualResult').textContent='Lịch vẫn bật.'
+ const copy=$('manualCopy')
+ copy.textContent='Sao chép ID'
+ copy.onclick=async()=>{try{await navigator.clipboard.writeText(x.name);copy.textContent='Đã sao chép'}catch{copy.textContent='Hãy sao chép '+x.name}}
+ $('manualResume').onclick=async()=>{
+  $('manualResume').disabled=true
+  await send({op:'resume',name:x.name})
+  if(active===x){$('manualResult').textContent=$('notice').textContent;await sync()}
+ }
+ const viewport=$('viewport')
+ viewport.replaceChildren()
+ if(x.provider==='leofame'){
+  const frame=elem('iframe')
+  frame.title='Leofame · trang dịch vụ bên ngoài'
+  frame.referrerPolicy='no-referrer'
+  frame.setAttribute('sandbox','allow-forms allow-scripts allow-same-origin')
+  frame.src=url
+  viewport.append(frame)
+  $('hint').textContent='Nếu khung trống hoặc không hiện CAPTCHA, chọn Mở trong tab riêng.'
+ }else{
+  const popup=()=>window.open(url,'_blank','popup=yes,width=580,height=760,noopener,noreferrer')
+  const again=elem('button','Mở lại cửa sổ ↗')
+  again.onclick=popup
+  viewport.append(again)
+  $('hint').textContent='Dịch vụ chỉ cho xem trang riêng. Nếu trình duyệt chặn cửa sổ, chọn Mở trong tab riêng.'
+  popup()
+ }
+ if(!manual.open)manual.showModal()
+}
 $('closeReview').onclick=()=>review.close()
 $('pending').onclick=()=>review.showModal()
 let seen=new Set(),caseKey=''
 function updateReview(jobs){
+ if(active){
+  const job=jobs.find(j=>j.name===active.name&&j.provider===active.provider)
+  if(!job)manual.close()
+  else $('manualResume').disabled=!!(job.enabled||job.busy)
+ }
  const items=jobs.filter(isBlocked)
  const keys=items.map(x=>[x.name,x.provider,x.runs,x.due].join('/'))
  const fresh=keys.some(k=>!seen.has(k))
@@ -59,16 +126,12 @@ function updateReview(jobs){
   const item=elem('div','','case')
   const msg=x.note.includes('hoặc')?'Chưa rõ dịch vụ yêu cầu CAPTCHA hay đã chặn truy cập.':x.note.includes('HTTP')?x.note+' · Có thể không có CAPTCHA.':'Dịch vụ yêu cầu xác minh. Nếu có CAPTCHA, hãy giải trực tiếp trên trang dịch vụ.'
   item.append(elem('b','@'+x.name+' · '+x.provider),elem('p',msg))
-  const link=elem('a','Mở '+x.provider+' ↗')
-  link.href=pages[x.provider];link.target='_blank';link.rel='noopener noreferrer'
-  const copy=elem('button','Sao chép ID')
-  copy.onclick=async()=>{try{await navigator.clipboard.writeText(x.name);copy.textContent='Đã sao chép'}catch{copy.textContent='ID để sao chép · '+x.name}}
-  const resume=elem('button','Bật lại lịch cho @'+x.name)
-  resume.onclick=()=>send({op:'resume',name:x.name})
-  item.append(copy,link,resume)
+  const start=elem('button',x.provider==='leofame'?'Xác minh trong Nhịp':'Mở cửa sổ xác minh ↗','primary')
+  start.onclick=()=>openManual(x)
+  item.append(start)
   $('cases').append(item)
  }
- if(fresh&&!review.open)review.showModal()
+ if(fresh&&!review.open&&!manual.open)review.showModal()
 }
 let offset=0,prev='',seq=0
 function tick(){document.querySelectorAll('[data-due]').forEach(el=>{let s=Math.max(0,Math.ceil(+el.dataset.due-offset-Date.now()/1000));el.textContent=s?[Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':'):'Xếp hàng'})}
@@ -87,9 +150,14 @@ function render(data){
  else if(!x.enabled){
  let verify=isBlocked(x)
  state.append(elem('small',verify?'Cần kiểm tra':'Tạm dừng',verify?'red':''))
- if(verify){const b=elem('button','Xem hướng dẫn','warning');b.onclick=()=>review.showModal();text.append(b)}
+
  }
  else{let t=elem('span','','clock');t.dataset.due=x.due;state.append(elem('small','Lượt tiếp'),t)}
+ if(!x.busy){
+  const button=elem('button',x.provider==='leofame'?'Xác minh tại đây':'Xác minh ↗',isBlocked(x)?'warning':'')
+  button.onclick=()=>openManual(x)
+  text.append(button)
+ }
  let pause=elem('button',x.enabled?'Tạm dừng':'Tiếp tục'),del=elem('button','Xóa','red')
  pause.onclick=()=>send({op:x.enabled?'pause':'resume',name:x.name})
  del.onclick=()=>{if(confirm('Xóa @'+x.name+' khỏi lịch?'))send({op:'delete',name:x.name})}
