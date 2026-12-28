@@ -29,6 +29,7 @@ VALID_TOKENS: set[str] = set()
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LIST_FILE = os.path.join(BASE_DIR, "tt.txt")
 STATE_FILE = os.path.join(BASE_DIR, "tik_state.json")
+REMOVED_FILE = os.path.join(BASE_DIR, "tik_removed.json")
 GOAL_FILE = os.path.join(BASE_DIR, "tik_goals.json")
 LOG_FILE = os.path.join(BASE_DIR, "tik.log")
 TIK_SCRIPT = os.path.join(BASE_DIR, "tik.py")
@@ -72,6 +73,86 @@ def _read_state() -> dict:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _read_removed() -> dict:
+    if not os.path.exists(REMOVED_FILE):
+        return {}
+    try:
+        with open(REMOVED_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_removed(data: dict) -> None:
+    try:
+        with open(REMOVED_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def _archive_removed(clean_ids: list[str]) -> None:
+    """Lưu lại thống kê cuối cùng của ID bị gỡ vào tik_removed.json và xóa khỏi tik_state.json."""
+    if not clean_ids:
+        return
+    state = _read_state()
+    if not state:
+        return
+    removed = _read_removed()
+    targets_set = {c.split(":", 1)[-1].lstrip("@").strip().lower() for c in clean_ids if c}
+    new_state = {}
+    for k, row in state.items():
+        if not isinstance(row, dict):
+            continue
+        r_raw = str(row.get("raw") or "").lstrip("@").strip().lower()
+        r_user = str(row.get("username") or "").lstrip("@").strip().lower()
+        r_vid = str(row.get("aweme_id") or "").strip().lower()
+        if any(tc == r_raw or tc == r_user or (r_vid and r_vid in tc) for tc in targets_set):
+            removed[k] = row
+        else:
+            new_state[k] = row
+    _write_removed(removed)
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(new_state, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def _kill_stray_tik_processes() -> None:
+    """Đảm bảo không còn tiến trình tik.py mồ côi nào chạy ngầm ngoài tầm kiểm soát."""
+    if os.name == "nt" or not os.path.isdir("/proc"):
+        return
+    my_pid = os.getpid()
+    pids: list[int] = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == my_pid:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if "tik.py" in cmd and "web_tik.py" not in cmd:
+            pids.append(pid)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGINT)
+        except Exception:
+            pass
+    if pids:
+        time.sleep(1.0)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
 
 
 def _read_goals() -> dict[str, int]:
@@ -127,6 +208,7 @@ def _goal_monitor_loop() -> None:
                 completed.append(t)
 
         if completed:
+            _archive_removed(completed)
             new_targets = [x for x in targets if x not in completed]
             _write_targets(new_targets)
             for c in completed:
@@ -154,6 +236,7 @@ def _start_tik(web: str = "all") -> tuple[bool, str]:
     with PROC_LOCK:
         if _is_running():
             return False, "Tool đang chạy rồi"
+        _kill_stray_tik_processes()
         if not os.path.exists(TIK_SCRIPT):
             return False, f"Không tìm thấy {TIK_SCRIPT}"
         if not os.path.exists(LIST_FILE):
@@ -169,6 +252,7 @@ def _start_tik(web: str = "all") -> tuple[bool, str]:
             stdout=log_f,
             stderr=subprocess.STDOUT,
             env=env,
+            start_new_session=True,
         )
         PROC_WEB = web
         return True, f"Đã bật tik.py (PID {PROC.pid}, web={web})"
@@ -177,20 +261,25 @@ def _start_tik(web: str = "all") -> tuple[bool, str]:
 def _stop_tik() -> tuple[bool, str]:
     global PROC
     with PROC_LOCK:
-        if not _is_running():
-            PROC = None
-            return False, "Tool đang dừng"
-        try:
-            PROC.send_signal(signal.SIGINT)
-            PROC.wait(timeout=6)
-        except Exception:
+        was_running = _is_running()
+        if PROC is not None:
             try:
-                PROC.terminate()
-                PROC.wait(timeout=3)
+                if os.name != "nt":
+                    os.killpg(PROC.pid, signal.SIGINT)
+                else:
+                    PROC.send_signal(signal.SIGINT)
+                PROC.wait(timeout=5)
             except Exception:
-                PROC.kill()
-        PROC = None
-        return True, "Đã dừng tik.py"
+                try:
+                    if os.name != "nt":
+                        os.killpg(PROC.pid, signal.SIGKILL)
+                    else:
+                        PROC.kill()
+                except Exception:
+                    pass
+            PROC = None
+        _kill_stray_tik_processes()
+        return (True, "Đã dừng tik.py") if was_running else (False, "Tool đang dừng")
 
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -348,62 +437,89 @@ async function refresh() {
 
     const tbody = document.getElementById('stateBody');
     const rbody = document.getElementById('removedBody');
-    const rows = Object.values(d.state || {});
+    const activeRows = Object.values(d.state || {});
+    const removedRows = Object.values(d.removed || {});
     const goals = d.goals || {};
     const activeTargets = (d.targets || []).map(t => t.split(':').pop().replace(/^@/, '').trim().toLowerCase());
-    if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="6" style="color:#9ca3af">Chưa có dữ liệu</td></tr>';
-      rbody.innerHTML = '<tr><td colspan="4" style="color:#9ca3af">Chưa có</td></tr>';
-    } else {
+    const provShort = p => ({tikfollowers:'TF', tikfames:'FM', leofame:'LF'}[p] || (p||'').slice(0,2).toUpperCase());
+
+    const buildGroups = (rows) => {
       const groups = {};
       for (const r of rows) {
         const tid = r.target_id || (r.username ? '@' + r.username : (r.aweme_id || r.raw || 'other'));
         if (!groups[tid]) groups[tid] = [];
         groups[tid].push(r);
       }
-      let activeHtml = '';
-      let removedHtml = '';
-      for (const [tid, grp] of Object.entries(groups)) {
-        const rep = grp[0];
-        const name = rep.username ? '@' + rep.username : (rep.aweme_id || rep.raw || tid);
-        const cleanId = name.replace(/^@/, '').trim().toLowerCase();
-        const isActive = activeTargets.some(a => a === cleanId || (rep.aweme_id && a.includes(rep.aweme_id)));
-        const baseFl = grp.find(x => x.base_fl !== null && x.base_fl !== undefined)?.base_fl;
-        const curFl = grp.find(x => x.cur_fl !== null && x.cur_fl !== undefined)?.cur_fl;
-        const maxReal = Math.max(...grp.map(x => Number(x.real_total || 0)));
-        const totalOk = grp.reduce((s, x) => s + Number(x.ok || 0), 0);
-        const apiParts = grp.map(x => {
-          const short = (x.provider || '').slice(0, 2).toUpperCase();
-          return `${short} +${fmt(x.api_total || 0)}`;
-        }).join(' · ');
-        const matchKey = Object.keys(goals).find(k => k.toLowerCase().includes(cleanId));
-        const gVal = matchKey ? (goals[matchKey] || 0) : 0;
-        const gLabel = gVal > 0 ? `+${fmt(gVal)}` : 'Vĩnh viễn';
-        const notes = grp.map(x => x.note).filter(n => n && n !== '-');
-        const stTxt = notes.length ? notes[0] : (totalOk > 0 ? `Đã chạy ${totalOk} lần` : 'Đang chờ');
+      return groups;
+    };
 
-        const rawKey = matchKey || name;
-        if (isActive) {
-          activeHtml += `<tr>
-            <td class="cyan" style="font-weight:700">${name} <span style="color:#9ca3af;font-weight:400;font-size:12px">(${gLabel})</span></td>
-            <td class="num">${fmt(baseFl)} → <b class="cyan">${fmt(curFl)}</b></td>
-            <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
-            <td class="num yellow">${apiParts}</td>
-            <td style="color:#cbd5e1">${stTxt}</td>
-            <td class="num"><button class="btn-sm" style="background:#7f1d1d" onclick="removeTarget('${rawKey.replace(/'/g, "\\'")}')">Gỡ</button></td>
-          </tr>`;
-        } else {
-          removedHtml += `<tr style="opacity:.7">
-            <td style="font-weight:600">${name}</td>
-            <td class="num">${fmt(baseFl)} → ${fmt(curFl)}</td>
-            <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
-            <td class="num yellow">${apiParts}</td>
-          </tr>`;
-        }
+    const activeGroups = buildGroups(activeRows);
+    let activeHtml = '';
+    const overflowRemoved = {};
+
+    for (const [tid, grp] of Object.entries(activeGroups)) {
+      const rep = grp[0];
+      const name = rep.username ? '@' + rep.username : (rep.aweme_id || rep.raw || tid);
+      const cleanId = name.replace(/^@/, '').trim().toLowerCase();
+      const isActive = activeTargets.some(a => a === cleanId || (rep.aweme_id && a.includes(rep.aweme_id)));
+      if (!isActive) {
+        overflowRemoved[tid] = grp;
+        continue;
       }
-      tbody.innerHTML = activeHtml || '<tr><td colspan="6" style="color:#9ca3af">Không có ID đang chạy</td></tr>';
-      rbody.innerHTML = removedHtml || '<tr><td colspan="4" style="color:#9ca3af">Chưa có</td></tr>';
+      const baseFl = grp.find(x => x.base_fl !== null && x.base_fl !== undefined)?.base_fl;
+      const curFl = grp.find(x => x.cur_fl !== null && x.cur_fl !== undefined)?.cur_fl;
+      const maxReal = Math.max(...grp.map(x => Number(x.real_total || 0)));
+      const totalOk = grp.reduce((s, x) => s + Number(x.ok || 0), 0);
+      const apiParts = grp.map(x => `${provShort(x.provider)} +${fmt(x.api_total || 0)}`).join(' · ');
+      const matchKey = Object.keys(goals).find(k => k.toLowerCase().includes(cleanId));
+      const gVal = matchKey ? (goals[matchKey] || 0) : 0;
+      const gLabel = gVal > 0 ? `+${fmt(gVal)}` : 'Vĩnh viễn';
+      const notes = grp.map(x => x.note).filter(n => n && n !== '-');
+      const nowSec = Date.now() / 1000;
+      const wakeTimes = grp.map(x => Number(x.ready_at || 0)).filter(w => w > nowSec);
+      let cdTxt = '';
+      if (wakeTimes.length) {
+        const rem = Math.max(0, Math.floor(Math.min(...wakeTimes) - nowSec));
+        const h = Math.floor(rem / 3600);
+        const m = Math.floor((rem % 3600) / 60);
+        const s = rem % 60;
+        const pad = n => String(n).padStart(2, '0');
+        cdTxt = h > 0 ? `⏳ ${pad(h)}:${pad(m)}:${pad(s)}` : `⏳ ${pad(m)}:${pad(s)}`;
+      }
+      const stTxt = cdTxt || (notes.length ? notes[0] : (totalOk > 0 ? `Đã chạy ${totalOk} lần` : 'Đang chờ'));
+      const rawKey = matchKey || name;
+      activeHtml += `<tr>
+        <td class="cyan" style="font-weight:700">${name} <span style="color:#9ca3af;font-weight:400;font-size:12px">(${gLabel})</span></td>
+        <td class="num">${fmt(baseFl)} → <b class="cyan">${fmt(curFl)}</b></td>
+        <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
+        <td class="num yellow">${apiParts}</td>
+        <td style="color:#cbd5e1">${stTxt}</td>
+        <td class="num"><button class="btn-sm" style="background:#7f1d1d" onclick="removeTarget('${rawKey.replace(/'/g, "\\'")}')">Gỡ</button></td>
+      </tr>`;
     }
+
+    const removedGroups = Object.assign({}, buildGroups(removedRows), overflowRemoved);
+    let removedHtml = '';
+    for (const [tid, grp] of Object.entries(removedGroups)) {
+      const rep = grp[0];
+      const name = rep.username ? '@' + rep.username : (rep.aweme_id || rep.raw || tid);
+      const cleanId = name.replace(/^@/, '').trim().toLowerCase();
+      if (activeTargets.some(a => a === cleanId || (rep.aweme_id && a.includes(rep.aweme_id)))) {
+        continue;
+      }
+      const baseFl = grp.find(x => x.base_fl !== null && x.base_fl !== undefined)?.base_fl;
+      const curFl = grp.find(x => x.cur_fl !== null && x.cur_fl !== undefined)?.cur_fl;
+      const maxReal = Math.max(...grp.map(x => Number(x.real_total || 0)));
+      const apiParts = grp.map(x => `${provShort(x.provider)} +${fmt(x.api_total || 0)}`).join(' · ');
+      removedHtml += `<tr style="opacity:.7">
+        <td style="font-weight:600">${name}</td>
+        <td class="num">${fmt(baseFl)} → ${fmt(curFl)}</td>
+        <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
+        <td class="num yellow">${apiParts}</td>
+      </tr>`;
+    }
+    tbody.innerHTML = activeHtml || '<tr><td colspan="6" style="color:#9ca3af">Không có ID đang chạy</td></tr>';
+    rbody.innerHTML = removedHtml || '<tr><td colspan="4" style="color:#9ca3af">Chưa có</td></tr>';
 
     const tl = document.getElementById('targetsList');
     tl.innerHTML = (d.targets || []).length ? d.targets.map(t => {
@@ -515,6 +631,7 @@ class Handler(BaseHTTPRequestHandler):
                 "targets": _read_targets(),
                 "goals": _read_goals(),
                 "state": _read_state(),
+                "removed": _read_removed(),
                 "logs": _read_logs(50),
             })
         else:
@@ -552,9 +669,22 @@ class Handler(BaseHTTPRequestHandler):
                 goals = _read_goals()
                 goals[t] = goal
                 _write_goals(goals)
+                t_clean = t.split(":", 1)[-1].lstrip("@").strip().lower()
+                rem = _read_removed()
+                changed_rem = False
+                for rk in list(rem.keys()):
+                    row = rem[rk] if isinstance(rem[rk], dict) else {}
+                    r_raw = str(row.get("raw") or "").lstrip("@").strip().lower()
+                    r_user = str(row.get("username") or "").lstrip("@").strip().lower()
+                    if t_clean and (t_clean == r_raw or t_clean == r_user):
+                        rem.pop(rk, None)
+                        changed_rem = True
+                if changed_rem:
+                    _write_removed(rem)
             self._send_json({"ok": True})
         elif path == "/api/remove":
             t = str(body.get("target") or "").strip()
+            _archive_removed([t])
             t_clean = t.split(":", 1)[-1].lstrip("@").strip().lower()
             items = [
                 x for x in _read_targets()
@@ -591,6 +721,7 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=int(os.getenv("PORT", "8080")))
     ap.add_argument("--host", default="0.0.0.0")
     opts = ap.parse_args()
+    _kill_stray_tik_processes()
     threading.Thread(target=_goal_monitor_loop, daemon=True).start()
     srv = ThreadingHTTPServer((opts.host, opts.port), Handler)
     print(f"Web UI đang chạy tại http://{opts.host}:{opts.port}", flush=True)
