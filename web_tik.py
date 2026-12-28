@@ -21,7 +21,7 @@ import threading
 import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 WEB_PASS = os.getenv("WEB_PASS", "Tien3006@")
 SESSION_SECRET = secrets.token_hex(16)
@@ -656,7 +656,158 @@ async function login() {
 """
 
 
+LOOKUP_PAGE = r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tra cứu tiến độ - TikTok Boost</title>
+<style>
+  :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --cyan:#22d3ee; --green:#4ade80; --yellow:#facc15; --red:#f87171; }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); padding: 20px; display: grid; place-items: center; min-height: 100vh; }
+  .wrap { width: 100%; max-width: 560px; display: grid; gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+  h2 { margin: 0 0 12px; color: var(--cyan); font-size: 18px; text-align: center; }
+  .row { display: flex; gap: 8px; }
+  input, button { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 14px; }
+  input { flex: 1; }
+  button { background: #0891b2; color: #fff; font-weight: 600; cursor: pointer; border: none; }
+  .stat { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+  .box { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .lbl { font-size: 12px; color: var(--muted); }
+  .val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+  .cyan { color: var(--cyan); }
+  .green { color: var(--green); }
+  .yellow { color: var(--yellow); }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .on { background: rgba(74,222,128,.15); color: var(--green); }
+  .off { background: rgba(148,163,184,.15); color: #cbd5e1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h2>★ TRA CỨU TIẾN ĐỘ TIKTOK</h2>
+    <div class="row">
+      <input id="q" placeholder="Nhập username TikTok (vd: tien2k6.0)..." onkeydown="if(event.key==='Enter')search()">
+      <button onclick="search()">Tra cứu</button>
+    </div>
+    <div id="result" style="margin-top:14px;color:var(--muted);text-align:center;font-size:14px">Nhập username để kiểm tra trạng thái.</div>
+  </div>
+</div>
+<script>
+let CUR_Q = new URLSearchParams(location.search).get('u') || '';
+if (CUR_Q) document.getElementById('q').value = CUR_Q;
+
+function fmt(n) { return (n === null || n === undefined || n === '') ? '-' : Number(n).toLocaleString('vi-VN'); }
+function fmtCd(remSec) {
+  const rem = Math.max(0, Math.floor(remSec));
+  const m = Math.floor(rem / 60), s = rem % 60;
+  return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+async function loadLookup() {
+  if (!CUR_Q) return;
+  try {
+    const r = await fetch('/api/lookup?q=' + encodeURIComponent(CUR_Q));
+    const d = await r.json();
+    const box = document.getElementById('result');
+    if (!d.found) {
+      box.innerHTML = `<div style="color:var(--red)">Không tìm thấy dữ liệu cho <b>${CUR_Q}</b></div>`;
+      return;
+    }
+    const nowSec = d.server_time || (Date.now() / 1000);
+    let stTxt = d.status_label;
+    if (d.active && d.running && d.ready_at > nowSec) {
+      stTxt += ` • Chạy tiếp sau ⏳ ${fmtCd(d.ready_at - nowSec)}`;
+    }
+    box.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <b class="cyan" style="font-size:16px">${d.name}</b>
+        <span class="badge ${d.active && d.running ? 'on' : 'off'}">${stTxt}</span>
+      </div>
+      <div class="stat">
+        <div class="box"><div class="lbl">Số FL (Gốc → Hiện tại)</div><div class="val">${fmt(d.base_fl)} → <span class="cyan">${fmt(d.cur_fl)}</span></div></div>
+        <div class="box"><div class="lbl">Thực tăng</div><div class="val green">${d.real_total > 0 ? '+'+fmt(d.real_total) : '0'}</div></div>
+        <div class="box"><div class="lbl">Mục tiêu</div><div class="val yellow">${d.goal > 0 ? '+'+fmt(d.goal) : 'Vĩnh viễn'}</div></div>
+        <div class="box"><div class="lbl">API đã gửi</div><div class="val">${fmt(d.api_total)}</div></div>
+      </div>`;
+  } catch (e) {}
+}
+function search() {
+  CUR_Q = document.getElementById('q').value.trim().replace(/^@/, '');
+  if (!CUR_Q) return;
+  history.replaceState(null, '', '?u=' + encodeURIComponent(CUR_Q));
+  loadLookup();
+}
+if (CUR_Q) loadLookup();
+setInterval(loadLookup, 3000);
+</script>
+</body>
+</html>
+"""
+
+
+def _lookup_target(query: str) -> dict:
+    q = query.strip().lstrip("@").lower()
+    if not q:
+        return {"found": False}
+    targets = _read_targets()
+    active_list = [t.split(":", 1)[-1].lstrip("@").strip().lower() for t in targets]
+    is_active = any(a == q or (len(q) >= 8 and q in a) for a in active_list)
+
+    all_rows = list(_read_state().values()) + list(_read_removed().values())
+    matched = []
+    for row in all_rows:
+        if not isinstance(row, dict):
+            continue
+        r_raw = str(row.get("raw") or "").lstrip("@").strip().lower()
+        r_user = str(row.get("username") or "").lstrip("@").strip().lower()
+        r_vid = str(row.get("aweme_id") or "").strip().lower()
+        if q == r_raw or q == r_user or (r_vid and q == r_vid):
+            matched.append(row)
+
+    goals = _read_goals()
+    goal_val = 0
+    for gk, gv in goals.items():
+        if gk.split(":", 1)[-1].lstrip("@").strip().lower() == q:
+            goal_val = int(gv or 0)
+            break
+
+    if not matched and not is_active:
+        return {"found": False}
+
+    base_fl = next((r.get("base_fl") for r in matched if r.get("base_fl") is not None), None)
+    cur_fl = next((r.get("cur_fl") for r in matched if r.get("cur_fl") is not None), None)
+    real_total = max((int(r.get("real_total") or 0) for r in matched), default=0)
+    api_total = sum(int(r.get("api_total") or 0) for r in matched)
+    now_s = time.time()
+    wakes = [float(r.get("ready_at") or 0) for r in matched if float(r.get("ready_at") or 0) > now_s]
+    ready_at = min(wakes) if wakes else 0.0
+    name = next(("@" + str(r["username"]) for r in matched if r.get("username")), "@" + q)
+    running = _is_running()
+    status_label = ("Đang chạy" if running else "Đang tạm dừng") if is_active else "Đã hoàn thành / Đã gỡ"
+    return {
+        "found": True,
+        "name": name,
+        "active": is_active,
+        "running": running,
+        "status_label": status_label,
+        "base_fl": base_fl,
+        "cur_fl": cur_fl,
+        "real_total": real_total,
+        "api_total": api_total,
+        "goal": goal_val,
+        "ready_at": ready_at,
+        "server_time": now_s,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
+    def _is_lookup_host(self) -> bool:
+        host = (self.headers.get("Host") or "").split(":")[0].strip().lower()
+        return host.startswith("tracuu.")
+
     def _is_authed(self) -> bool:
         raw = self.headers.get("Cookie") or ""
         c = SimpleCookie()
@@ -684,7 +835,22 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if self._is_lookup_host():
+            if path == "/":
+                body = LOOKUP_PAGE.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/api/lookup":
+                q = (parse_qs(parsed.query).get("q") or [""])[0]
+                self._send_json(_lookup_target(q))
+            else:
+                self._send_json({"error": "forbidden"}, 403)
+            return
         if not self._is_authed():
             body = LOGIN_PAGE.encode("utf-8")
             self.send_response(200)
@@ -715,6 +881,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if self._is_lookup_host():
+            self._send_json({"error": "forbidden"}, 403)
+            return
         path = urlparse(self.path).path
         body = self._read_json()
         if path == "/api/login":
