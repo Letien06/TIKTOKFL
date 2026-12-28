@@ -20,10 +20,14 @@ def run(name, provider):
         if e.daily: return ['Đạt giới hạn ngày', e.wake_at or fl.next_midnight(),False]
         if e.cooldown: return ['Dịch vụ yêu cầu chờ',e.wake_at or 0,False]
         if e.not_found: return ['Không tìm thấy ID hoặc hồ sơ riêng tư',0,True]
-        if e.human_check or e.status in (401,403): return ['Cần xác minh truy cập',0,True]
+        if e.human_check: return ['Cần xác minh truy cập',0,True]
+        if e.status in (401,403): return [f'Bị từ chối truy cập (HTTP {e.status})',0,True]
         return [f'Lỗi API HTTP {e.status}',e.wake_at or 0,False]
     except Exception as e:
-        if any(x in str(e).lower() for x in ('turnstile','human_check','403','cloudflare','captcha')):
+        if any(x in str(e).lower() for x in ('turnstile','human_check','captcha')):
+            return ['Cần xác minh truy cập',0,True]
+        if '403' in str(e): return ['Bị từ chối truy cập (HTTP 403)',0,True]
+        if 'cloudflare' in str(e).lower():
             return ['Dịch vụ yêu cầu xác minh hoặc chặn truy cập',0,True]
         return ['Lỗi kết nối hoặc dịch vụ · '+type(e).__name__,0,False]
 

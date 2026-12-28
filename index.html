@@ -2,9 +2,24 @@
 <title>Nhịp • Lịch TikTok</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0e1117;color:#f1f5fa;font:15px/1.55 "Segoe UI",system-ui,sans-serif}main{max-width:1140px;margin:auto;padding:0 24px 60px}nav,header,.line,.actions{display:flex;align-items:center;gap:12px;justify-content:space-between}nav{border-bottom:1px solid #29303c;padding:22px 0}strong{font-size:20px;letter-spacing:-.6px}svg{vertical-align:middle;margin-right:8px}header{margin:36px 0 22px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:18px;margin-bottom:14px}p,small,label,time{color:#a4afc2;font-size:14px}small{display:block}section{background:#171c25;border:1px solid #2c3341;border-radius:16px;padding:22px;margin-bottom:18px}article{display:grid;grid-template-columns:340px 1fr;gap:18px;align-items:start}textarea,select,button{font:inherit;padding:10px 12px;color:inherit;border-radius:9px;background:#10151e;border:1px solid #343e50}textarea,select{width:100%;margin:7px 0 10px}textarea{resize:vertical}button{cursor:pointer;font-weight:600;font-size:13px;white-space:nowrap}button:hover{border-color:#60dfc2}button:disabled{opacity:.55}button.primary{background:#69ebc7;color:#082b24;border:none;width:100%;font-size:15px;margin-top:16px;padding:12px}#conn,.green,output{color:#72eac9}output{display:block;margin-top:10px;font-size:14px}.row{display:grid;grid-template-columns:minmax(0,1fr) 118px auto;align-items:center;gap:12px;padding:16px 0;border-top:1px solid #2b3341;overflow-wrap:anywhere}.row button{padding:7px 10px}.actions{gap:6px}.red{color:#ffa397}.clock{font:16px monospace;color:#a6bbff}.empty{text-align:center;padding:55px 5px;border:1px dashed #364256;border-radius:12px}.log{padding:10px 0;display:grid;grid-template-columns:90px 1fr 2fr;gap:8px;border-top:1px solid #283140;font-size:14px;overflow-wrap:anywhere}#logs{max-height:290px;overflow:auto}#summary{font-size:14px;color:#adbfff}label{display:block}#conn{font-size:13px}b{font-weight:600}@media(max-width:860px){article{grid-template-columns:1fr;gap:0}main{padding:0 14px 36px}section{padding:16px}header{align-items:start;flex-direction:column;margin:20px 0}h1{font-size:26px}.row{grid-template-columns:1fr auto}.actions{grid-column:1/-1;justify-content:start}.log{grid-template-columns:72px 1fr}.log span{grid-column:2}}
+
+dialog{background:#171c25;color:inherit;border:1px solid #4d596c;border-radius:19px;padding:24px;width:min(460px,94vw);max-height:86vh}
+dialog::backdrop{background:#050710c9}
+#pending,.warning{color:#ffce88;border-color:#745631;background:#342719}
+#pending{margin-bottom:16px;width:100%;font-size:15px;text-align:left}
+.case{margin-top:16px;border-top:1px solid #364256;padding-top:16px;overflow-wrap:anywhere}
+.case a{display:block;text-align:center;text-decoration:none;background:#69ebc7;color:#0c2520;font-weight:650;border-radius:10px;padding:10px;margin-top:10px}
+.case button{margin-top:9px;width:100%}
+dialog h2{margin:0}dialog p{margin-top:10px}dialog .line{position:sticky;top:-24px;background:#171c25;padding:10px 0}
 </style><main>
 <nav><strong><svg width="32" height="32" viewBox="0 0 32 32"><rect width="32" height="32" rx="10" fill="#69ebc7"/><path d="M5 17h6l4-10 4 18 3-8h5" fill="none" stroke="#10372f" stroke-width="2.5" stroke-linejoin="round"/></svg>Nhịp</strong><span id="conn">Đang kết nối…</span></nav>
 <header><div><h1>Lịch chạy TikTok</h1><p>Chế độ Follow · Tối đa 2 ID cùng lúc</p></div><span id="summary"></span></header>
+<button id="pending" hidden></button>
+<dialog id="review" aria-labelledby="reviewTitle">
+<div class="line"><h2 id="reviewTitle">Cần bạn kiểm tra</h2><button id="closeReview">Để sau</button></div>
+<p>Các ID dưới đây đã tạm dừng. Mở trang dịch vụ, nhập ID và hoàn tất lượt này tại đó nếu trang cho phép.</p>
+<p>Phiên trình duyệt tách biệt với VPS. Bật lại lịch chỉ cho phép VPS thử ở lượt kế tiếp. Bạn có thể phải xác minh lại.</p>
+<div id="cases"></div></dialog>
 <article><section><h2>Thêm vào lịch</h2><form id="form">
 <label>ID hoặc liên kết hồ sơ<textarea required id="ids" rows="5" placeholder="@ten_thu_nhat&#10;@ten_thu_hai, ten_thu_ba"></textarea></label>
 <small>Phân cách bằng dấu phẩy, khoảng trắng hoặc xuống dòng. ID trùng sẽ được bỏ qua.</small><br>
@@ -17,12 +32,51 @@
 <script>
 const $=id=>document.getElementById(id)
 function elem(tag,txt='',cls=''){let el=document.createElement(tag);el.textContent=txt;el.className=cls;return el}
+const pages={
+ tikfollowers:'https://tikfollowers.com/free-tiktok-followers',
+ tikfames:'https://tikfames.com/free-tiktok-fans',
+ leofame:'https://leofame.com/free-tiktok-followers'
+}
+const isBlocked=x=>!x.enabled&&!x.busy&&/xác minh|từ chối truy cập|chặn truy cập/i.test(x.note)
+const review=$('review')
+$('closeReview').onclick=()=>review.close()
+$('pending').onclick=()=>review.showModal()
+let seen=new Set(),caseKey=''
+function updateReview(jobs){
+ const items=jobs.filter(isBlocked)
+ const keys=items.map(x=>[x.name,x.provider,x.runs,x.due].join('/'))
+ const fresh=keys.some(k=>!seen.has(k))
+ seen=new Set(keys)
+ $('pending').hidden=!items.length
+ $('pending').textContent=items.length+' ID cần kiểm tra · Mở danh sách →'
+ document.title=(items.length?'('+items.length+') ':'')+'Nhịp • Lịch TikTok'
+ if(!items.length&&review.open)review.close()
+ const key=JSON.stringify(keys)
+ if(caseKey===key)return
+ caseKey=key
+ $('cases').replaceChildren()
+ for(const x of items){
+  const item=elem('div','','case')
+  const msg=x.note.includes('hoặc')?'Chưa rõ dịch vụ yêu cầu CAPTCHA hay đã chặn truy cập.':x.note.includes('HTTP')?x.note+' · Có thể không có CAPTCHA.':'Dịch vụ yêu cầu xác minh. Nếu có CAPTCHA, hãy giải trực tiếp trên trang dịch vụ.'
+  item.append(elem('b','@'+x.name+' · '+x.provider),elem('p',msg))
+  const link=elem('a','Mở '+x.provider+' ↗')
+  link.href=pages[x.provider];link.target='_blank';link.rel='noopener noreferrer'
+  const copy=elem('button','Sao chép ID')
+  copy.onclick=async()=>{try{await navigator.clipboard.writeText(x.name);copy.textContent='Đã sao chép'}catch{copy.textContent='ID để sao chép · '+x.name}}
+  const resume=elem('button','Bật lại lịch cho @'+x.name)
+  resume.onclick=()=>send({op:'resume',name:x.name})
+  item.append(copy,link,resume)
+  $('cases').append(item)
+ }
+ if(fresh&&!review.open)review.showModal()
+}
 let offset=0,prev='',seq=0
 function tick(){document.querySelectorAll('[data-due]').forEach(el=>{let s=Math.max(0,Math.ceil(+el.dataset.due-offset-Date.now()/1000));el.textContent=s?[Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':'):'Xếp hàng'})}
 function render(data){
  offset=data.now-Date.now()/1000
  let key=JSON.stringify([data.jobs,data.logs]);if(key===prev)return;prev=key
  let a=data.jobs
+ updateReview(a)
  $('summary').textContent=a.length+' ID  ·  '+a.filter(x=>x.busy).length+' đang chạy  ·  '+a.filter(x=>!x.enabled).length+' tạm dừng'
  $('jobs').replaceChildren()
  if(!a.length)$('jobs').append(elem('div','Chưa có ID. Thêm danh sách để bắt đầu.','empty'))
@@ -31,9 +85,9 @@ function render(data){
  text.append(elem('b','@'+x.name),elem('small',x.provider+' · '+x.runs+' lượt'),elem('small',x.note))
  if(x.busy) state.append(elem('span',x.enabled?'Đang chạy':'Đang dừng','green'))
  else if(!x.enabled){
- let verify=x.note.includes('xác minh')
- state.append(elem('small',verify?'Cần xác minh':'Tạm dừng',verify?'red':''))
- if(verify) text.append(elem('small','Kiểm tra quyền truy cập trên dịch vụ. Tiếp tục chỉ bật lại lịch.'))
+ let verify=isBlocked(x)
+ state.append(elem('small',verify?'Cần kiểm tra':'Tạm dừng',verify?'red':''))
+ if(verify){const b=elem('button','Xem hướng dẫn','warning');b.onclick=()=>review.showModal();text.append(b)}
  }
  else{let t=elem('span','','clock');t.dataset.due=x.due;state.append(elem('small','Lượt tiếp'),t)}
  let pause=elem('button',x.enabled?'Tạm dừng':'Tiếp tục'),del=elem('button','Xóa','red')
