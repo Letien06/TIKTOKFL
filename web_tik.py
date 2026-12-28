@@ -260,7 +260,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <div style="font-weight:600;margin-bottom:8px;color:var(--cyan)">◆ Bảng theo dõi mục tiêu</div>
+    <div style="font-weight:600;margin-bottom:8px;color:var(--cyan)">◆ ID đang chạy</div>
     <div style="overflow-x:auto">
       <table>
         <thead>
@@ -274,6 +274,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </tr>
         </thead>
         <tbody id="stateBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:600;margin-bottom:8px;color:var(--muted)">◆ ID đã gỡ</div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Mục tiêu (ID)</th>
+            <th class="num">Số FL (Gốc → Sau)</th>
+            <th class="num">Thực tăng</th>
+            <th class="num">API báo</th>
+          </tr>
+        </thead>
+        <tbody id="removedBody"></tbody>
       </table>
     </div>
   </div>
@@ -330,10 +347,13 @@ async function refresh() {
     b.className = 'badge ' + (d.running ? 'on' : 'off');
 
     const tbody = document.getElementById('stateBody');
+    const rbody = document.getElementById('removedBody');
     const rows = Object.values(d.state || {});
     const goals = d.goals || {};
+    const activeTargets = (d.targets || []).map(t => t.split(':').pop().replace(/^@/, '').trim().toLowerCase());
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="5" style="color:#9ca3af">Chưa có dữ liệu</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6" style="color:#9ca3af">Chưa có dữ liệu</td></tr>';
+      rbody.innerHTML = '<tr><td colspan="4" style="color:#9ca3af">Chưa có</td></tr>';
     } else {
       const groups = {};
       for (const r of rows) {
@@ -341,10 +361,13 @@ async function refresh() {
         if (!groups[tid]) groups[tid] = [];
         groups[tid].push(r);
       }
-      let html = '';
+      let activeHtml = '';
+      let removedHtml = '';
       for (const [tid, grp] of Object.entries(groups)) {
         const rep = grp[0];
         const name = rep.username ? '@' + rep.username : (rep.aweme_id || rep.raw || tid);
+        const cleanId = name.replace(/^@/, '').trim().toLowerCase();
+        const isActive = activeTargets.some(a => a === cleanId || (rep.aweme_id && a.includes(rep.aweme_id)));
         const baseFl = grp.find(x => x.base_fl !== null && x.base_fl !== undefined)?.base_fl;
         const curFl = grp.find(x => x.cur_fl !== null && x.cur_fl !== undefined)?.cur_fl;
         const maxReal = Math.max(...grp.map(x => Number(x.real_total || 0)));
@@ -353,23 +376,33 @@ async function refresh() {
           const short = (x.provider || '').slice(0, 2).toUpperCase();
           return `${short} +${fmt(x.api_total || 0)}`;
         }).join(' · ');
-        const matchKey = Object.keys(goals).find(k => k.toLowerCase().includes(name.replace('@','').toLowerCase()));
+        const matchKey = Object.keys(goals).find(k => k.toLowerCase().includes(cleanId));
         const gVal = matchKey ? (goals[matchKey] || 0) : 0;
         const gLabel = gVal > 0 ? `+${fmt(gVal)}` : 'Vĩnh viễn';
         const notes = grp.map(x => x.note).filter(n => n && n !== '-');
         const stTxt = notes.length ? notes[0] : (totalOk > 0 ? `Đã chạy ${totalOk} lần` : 'Đang chờ');
 
         const rawKey = matchKey || name;
-        html += `<tr>
-          <td class="cyan" style="font-weight:700">${name} <span style="color:#9ca3af;font-weight:400;font-size:12px">(${gLabel})</span></td>
-          <td class="num">${fmt(baseFl)} → <b class="cyan">${fmt(curFl)}</b></td>
-          <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
-          <td class="num yellow">${apiParts}</td>
-          <td style="color:#cbd5e1">${stTxt}</td>
-          <td class="num"><button class="btn-sm" style="background:#7f1d1d" onclick="removeTarget('${rawKey.replace(/'/g, "\\'")}')">Gỡ</button></td>
-        </tr>`;
+        if (isActive) {
+          activeHtml += `<tr>
+            <td class="cyan" style="font-weight:700">${name} <span style="color:#9ca3af;font-weight:400;font-size:12px">(${gLabel})</span></td>
+            <td class="num">${fmt(baseFl)} → <b class="cyan">${fmt(curFl)}</b></td>
+            <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
+            <td class="num yellow">${apiParts}</td>
+            <td style="color:#cbd5e1">${stTxt}</td>
+            <td class="num"><button class="btn-sm" style="background:#7f1d1d" onclick="removeTarget('${rawKey.replace(/'/g, "\\'")}')">Gỡ</button></td>
+          </tr>`;
+        } else {
+          removedHtml += `<tr style="opacity:.7">
+            <td style="font-weight:600">${name}</td>
+            <td class="num">${fmt(baseFl)} → ${fmt(curFl)}</td>
+            <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
+            <td class="num yellow">${apiParts}</td>
+          </tr>`;
+        }
       }
-      tbody.innerHTML = html;
+      tbody.innerHTML = activeHtml || '<tr><td colspan="6" style="color:#9ca3af">Không có ID đang chạy</td></tr>';
+      rbody.innerHTML = removedHtml || '<tr><td colspan="4" style="color:#9ca3af">Chưa có</td></tr>';
     }
 
     const tl = document.getElementById('targetsList');
