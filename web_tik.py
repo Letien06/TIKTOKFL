@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Web UI điều khiển tik.py trên VPS (không cần cài thêm thư viện ngoài).
+
+Chạy:
+    python3 web_tik.py --port 8080
+Mở trình duyệt:
+    http://<IP_VPS>:8080
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+WEB_PASS = os.getenv("WEB_PASS", "Tien3006@")
+SESSION_SECRET = secrets.token_hex(16)
+VALID_TOKENS: set[str] = set()
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LIST_FILE = os.path.join(BASE_DIR, "tt.txt")
+STATE_FILE = os.path.join(BASE_DIR, "tik_state.json")
+GOAL_FILE = os.path.join(BASE_DIR, "tik_goals.json")
+LOG_FILE = os.path.join(BASE_DIR, "tik.log")
+TIK_SCRIPT = os.path.join(BASE_DIR, "tik.py")
+
+PROC_LOCK = threading.Lock()
+PROC: subprocess.Popen | None = None
+PROC_WEB = "all"
+
+
+def _is_running() -> bool:
+    return PROC is not None and PROC.poll() is None
+
+
+def _read_targets() -> list[str]:
+    if not os.path.exists(LIST_FILE):
+        return []
+    out: list[str] = []
+    try:
+        with open(LIST_FILE, encoding="utf-8-sig") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    out.append(s)
+    except OSError:
+        pass
+    return out
+
+
+def _write_targets(items: list[str]) -> None:
+    with open(LIST_FILE, "w", encoding="utf-8") as f:
+        for item in items:
+            f.write(item + "\n")
+
+
+def _read_state() -> dict:
+    if not os.path.exists(STATE_FILE):
+        return {}
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _read_goals() -> dict[str, int]:
+    if not os.path.exists(GOAL_FILE):
+        return {}
+    try:
+        with open(GOAL_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return {str(k): int(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_goals(goals: dict[str, int]) -> None:
+    try:
+        with open(GOAL_FILE, "w", encoding="utf-8") as f:
+            json.dump(goals, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def _goal_monitor_loop() -> None:
+    """Tự động tắt đơn khi đạt đủ số lượng thực tăng mục tiêu."""
+    while True:
+        time.sleep(5)
+        if not _is_running():
+            continue
+        goals = _read_goals()
+        active_goals = {k: v for k, v in goals.items() if v > 0}
+        if not active_goals:
+            continue
+        state = _read_state()
+        targets = _read_targets()
+        if not targets or not state:
+            continue
+
+        completed: list[str] = []
+        for t in targets:
+            g = active_goals.get(t, 0)
+            if g <= 0:
+                continue
+            t_clean = t.split(":", 1)[-1].lstrip("@").strip().lower()
+            max_real = 0
+            for row in state.values():
+                if not isinstance(row, dict):
+                    continue
+                r_raw = str(row.get("raw") or "").lstrip("@").strip().lower()
+                r_user = str(row.get("username") or "").lstrip("@").strip().lower()
+                r_vid = str(row.get("aweme_id") or "").strip().lower()
+                if t_clean and (t_clean == r_raw or t_clean == r_user or (r_vid and r_vid in t_clean)):
+                    max_real = max(max_real, int(row.get("real_total") or 0))
+            if max_real >= g:
+                completed.append(t)
+
+        if completed:
+            new_targets = [x for x in targets if x not in completed]
+            _write_targets(new_targets)
+            for c in completed:
+                goals.pop(c, None)
+            _write_goals(goals)
+            web_cur = PROC_WEB
+            _stop_tik()
+            if new_targets:
+                _start_tik(web_cur)
+
+
+def _read_logs(max_lines: int = 50) -> list[str]:
+    if not os.path.exists(LOG_FILE):
+        return []
+    try:
+        with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+        return lines[-max_lines:]
+    except OSError:
+        return []
+
+
+def _start_tik(web: str = "all") -> tuple[bool, str]:
+    global PROC, PROC_WEB
+    with PROC_LOCK:
+        if _is_running():
+            return False, "Tool đang chạy rồi"
+        if not os.path.exists(TIK_SCRIPT):
+            return False, f"Không tìm thấy {TIK_SCRIPT}"
+        if not os.path.exists(LIST_FILE):
+            _write_targets([])
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        cmd = [sys.executable, TIK_SCRIPT, "--plain", "-f", LIST_FILE, "--web", web]
+        log_f = open(LOG_FILE, "a", encoding="utf-8", errors="replace")
+        PROC = subprocess.Popen(
+            cmd,
+            cwd=BASE_DIR,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+        PROC_WEB = web
+        return True, f"Đã bật tik.py (PID {PROC.pid}, web={web})"
+
+
+def _stop_tik() -> tuple[bool, str]:
+    global PROC
+    with PROC_LOCK:
+        if not _is_running():
+            PROC = None
+            return False, "Tool đang dừng"
+        try:
+            PROC.send_signal(signal.SIGINT)
+            PROC.wait(timeout=6)
+        except Exception:
+            try:
+                PROC.terminate()
+                PROC.wait(timeout=3)
+            except Exception:
+                PROC.kill()
+        PROC = None
+        return True, "Đã dừng tik.py"
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TikTok Boost Suite - Web</title>
+<style>
+  :root { --bg:#0b1120; --card:#111827; --border:#1f2937; --text:#e5e7eb; --muted:#9ca3af; --cyan:#22d3ee; --green:#4ade80; --yellow:#facc15; --red:#f87171; }
+  * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+  .wrap { max-width: 1100px; margin: 0 auto; display: grid; gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; border-color: #0891b2; }
+  .title { font-size: 18px; font-weight: 700; color: var(--cyan); }
+  .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .on { background: rgba(74,222,128,.15); color: var(--green); border: 1px solid rgba(74,222,128,.4); }
+  .off { background: rgba(248,113,113,.15); color: var(--red); border: 1px solid rgba(248,113,113,.4); }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select, button { padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 14px; }
+  input { flex: 1; min-width: 220px; }
+  button { cursor: pointer; font-weight: 600; border: none; }
+  .btn-cyan { background: #0891b2; color: #fff; }
+  .btn-green { background: #16a34a; color: #fff; }
+  .btn-red { background: #dc2626; color: #fff; }
+  .btn-sm { padding: 4px 8px; font-size: 12px; background: #374151; color: #fff; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .green { color: var(--green); font-weight: 700; }
+  .yellow { color: var(--yellow); }
+  .cyan { color: var(--cyan); }
+  pre { margin: 0; background: #020617; padding: 10px; border-radius: 8px; max-height: 240px; overflow: auto; font-size: 12px; color: #cbd5e1; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card top">
+    <div class="title">★ TIKTOK BOOST SUITE — VPS WEB</div>
+    <div class="row">
+      <span id="statusBadge" class="badge off">ĐANG DỪNG</span>
+      <select id="webMode">
+        <option value="all">Cả 3 web (TF + FM + LF)</option>
+        <option value="tikfollowers">Chỉ TikFollowers</option>
+        <option value="tikfames">Chỉ TikFames</option>
+        <option value="leofame">Chỉ Leofame</option>
+      </select>
+      <button class="btn-green" onclick="startTool()">▶ Chạy</button>
+      <button class="btn-red" onclick="stopTool()">■ Dừng</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <select id="prefixMode">
+        <option value="">Tự nhận diện</option>
+        <option value="follow:">Follow</option>
+        <option value="like:">Like video</option>
+        <option value="view:">View video</option>
+      </select>
+      <input id="targetInput" placeholder="Nhập username (vd: tien2k6.0) hoặc link video TikTok..." onkeydown="if(event.key==='Enter')addTarget()">
+      <input id="goalInput" type="number" min="0" placeholder="Thực tăng (0 = vĩnh viễn)" style="max-width:190px" onkeydown="if(event.key==='Enter')addTarget()">
+      <button class="btn-cyan" onclick="addTarget()">+ Thêm mục tiêu</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:600;margin-bottom:8px;color:var(--cyan)">◆ Bảng theo dõi mục tiêu</div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>Mục tiêu (ID)</th>
+            <th class="num">Số FL (Gốc → Sau)</th>
+            <th class="num">Thực tăng</th>
+            <th class="num">API báo</th>
+            <th>Trạng thái</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="stateBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:600;margin-bottom:8px">◆ Danh sách trong tt.txt</div>
+    <div id="targetsList" class="row"></div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:600;margin-bottom:8px">◆ Nhật ký hoạt động (tik.log)</div>
+    <pre id="logBox">Đang tải...</pre>
+  </div>
+</div>
+
+<script>
+async function api(path, body) {
+  const opt = body ? { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) } : {};
+  const r = await fetch(path, opt);
+  return r.json();
+}
+async function addTarget() {
+  const inp = document.getElementById('targetInput');
+  const gInp = document.getElementById('goalInput');
+  const pfx = document.getElementById('prefixMode').value;
+  const val = inp.value.trim();
+  const goal = parseInt(gInp.value || '0', 10) || 0;
+  if (!val) return;
+  await api('/api/add', { target: pfx + val, goal });
+  inp.value = '';
+  gInp.value = '';
+  refresh();
+}
+async function removeTarget(val) {
+  await api('/api/remove', { target: val });
+  refresh();
+}
+async function startTool() {
+  const web = document.getElementById('webMode').value;
+  const res = await api('/api/start', { web });
+  if (!res.ok) alert(res.msg);
+  refresh();
+}
+async function stopTool() {
+  await api('/api/stop', {});
+  refresh();
+}
+function fmt(n) { return (n === null || n === undefined || n === '') ? '-' : Number(n).toLocaleString('vi-VN'); }
+async function refresh() {
+  try {
+    const d = await api('/api/status');
+    const b = document.getElementById('statusBadge');
+    b.textContent = d.running ? `ĐANG CHẠY (${d.web})` : 'ĐANG DỪNG';
+    b.className = 'badge ' + (d.running ? 'on' : 'off');
+
+    const tbody = document.getElementById('stateBody');
+    const rows = Object.values(d.state || {});
+    const goals = d.goals || {};
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="5" style="color:#9ca3af">Chưa có dữ liệu</td></tr>';
+    } else {
+      const groups = {};
+      for (const r of rows) {
+        const tid = r.target_id || (r.username ? '@' + r.username : (r.aweme_id || r.raw || 'other'));
+        if (!groups[tid]) groups[tid] = [];
+        groups[tid].push(r);
+      }
+      let html = '';
+      for (const [tid, grp] of Object.entries(groups)) {
+        const rep = grp[0];
+        const name = rep.username ? '@' + rep.username : (rep.aweme_id || rep.raw || tid);
+        const baseFl = grp.find(x => x.base_fl !== null && x.base_fl !== undefined)?.base_fl;
+        const curFl = grp.find(x => x.cur_fl !== null && x.cur_fl !== undefined)?.cur_fl;
+        const maxReal = Math.max(...grp.map(x => Number(x.real_total || 0)));
+        const totalOk = grp.reduce((s, x) => s + Number(x.ok || 0), 0);
+        const apiParts = grp.map(x => {
+          const short = (x.provider || '').slice(0, 2).toUpperCase();
+          return `${short} +${fmt(x.api_total || 0)}`;
+        }).join(' · ');
+        const matchKey = Object.keys(goals).find(k => k.toLowerCase().includes(name.replace('@','').toLowerCase()));
+        const gVal = matchKey ? (goals[matchKey] || 0) : 0;
+        const gLabel = gVal > 0 ? `+${fmt(gVal)}` : 'Vĩnh viễn';
+        const notes = grp.map(x => x.note).filter(n => n && n !== '-');
+        const stTxt = notes.length ? notes[0] : (totalOk > 0 ? `Đã chạy ${totalOk} lần` : 'Đang chờ');
+
+        const rawKey = matchKey || name;
+        html += `<tr>
+          <td class="cyan" style="font-weight:700">${name} <span style="color:#9ca3af;font-weight:400;font-size:12px">(${gLabel})</span></td>
+          <td class="num">${fmt(baseFl)} → <b class="cyan">${fmt(curFl)}</b></td>
+          <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
+          <td class="num yellow">${apiParts}</td>
+          <td style="color:#cbd5e1">${stTxt}</td>
+          <td class="num"><button class="btn-sm" style="background:#7f1d1d" onclick="removeTarget('${rawKey.replace(/'/g, "\\'")}')">Gỡ</button></td>
+        </tr>`;
+      }
+      tbody.innerHTML = html;
+    }
+
+    const tl = document.getElementById('targetsList');
+    tl.innerHTML = (d.targets || []).length ? d.targets.map(t => {
+      const g = goals[t] || 0;
+      const gTxt = g > 0 ? `+${fmt(g)}` : 'Vĩnh viễn';
+      return `
+      <span class="badge" style="background:#1e293b;border:1px solid #334155">
+        ${t} <span style="color:var(--cyan);margin:0 4px">(${gTxt})</span> <button class="btn-sm" onclick="removeTarget('${t.replace(/'/g, "\\'")}')">✕</button>
+      </span>`;
+    }).join('') : '<span style="color:#9ca3af">Trống</span>';
+
+    const lb = document.getElementById('logBox');
+    lb.textContent = (d.logs || []).join('\n') || 'Chưa có log.';
+    lb.scrollTop = lb.scrollHeight;
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>
+"""
+
+
+LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Đăng nhập - TikTok Boost Suite</title>
+<style>
+  body { margin:0; background:#0b1120; color:#e5e7eb; font-family:system-ui,sans-serif; display:grid; place-items:center; min-height:100vh; }
+  .box { background:#111827; border:1px solid #1f2937; border-radius:12px; padding:24px; width:320px; display:grid; gap:12px; }
+  h2 { margin:0; color:#22d3ee; font-size:18px; text-align:center; }
+  input, button { padding:10px 12px; border-radius:8px; border:1px solid #1f2937; background:#0f172a; color:#e5e7eb; font-size:14px; }
+  button { background:#0891b2; color:#fff; font-weight:600; cursor:pointer; border:none; }
+  .err { color:#f87171; font-size:13px; text-align:center; display:none; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <h2>★ TIKTOK BOOST SUITE</h2>
+    <input id="pw" type="password" placeholder="Nhập mật khẩu..." onkeydown="if(event.key==='Enter')login()">
+    <button onclick="login()">Đăng nhập</button>
+    <div id="err" class="err">Sai mật khẩu!</div>
+  </div>
+<script>
+async function login() {
+  const pw = document.getElementById('pw').value;
+  const r = await fetch('/api/login', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:pw}) });
+  const d = await r.json();
+  if (d.ok) location.reload();
+  else document.getElementById('err').style.display = 'block';
+}
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _is_authed(self) -> bool:
+        raw = self.headers.get("Cookie") or ""
+        c = SimpleCookie()
+        try:
+            c.load(raw)
+        except Exception:
+            return False
+        m = c.get("tik_auth")
+        return bool(m and m.value in VALID_TOKENS)
+    def _send_json(self, obj: dict, code: int = 200) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self) -> dict:
+        ln = int(self.headers.get("Content-Length") or 0)
+        if ln <= 0:
+            return {}
+        try:
+            return json.loads(self.rfile.read(ln).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if not self._is_authed():
+            body = LOGIN_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/status":
+            self._send_json({
+                "running": _is_running(),
+                "web": PROC_WEB,
+                "targets": _read_targets(),
+                "goals": _read_goals(),
+                "state": _read_state(),
+                "logs": _read_logs(50),
+            })
+        else:
+            self._send_json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        body = self._read_json()
+        if path == "/api/login":
+            pw = str(body.get("password") or "")
+            if pw == WEB_PASS:
+                tok = hashlib.sha256((SESSION_SECRET + secrets.token_hex(8)).encode()).hexdigest()
+                VALID_TOKENS.add(tok)
+                data = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Set-Cookie", f"tik_auth={tok}; Path=/; HttpOnly; SameSite=Lax")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            else:
+                self._send_json({"ok": False}, 401)
+            return
+        if not self._is_authed():
+            self._send_json({"error": "unauthorized"}, 401)
+            return
+        if path == "/api/add":
+            t = str(body.get("target") or "").strip()
+            goal = max(0, int(body.get("goal") or 0))
+            if t:
+                items = _read_targets()
+                if t not in items:
+                    items.append(t)
+                    _write_targets(items)
+                goals = _read_goals()
+                goals[t] = goal
+                _write_goals(goals)
+            self._send_json({"ok": True})
+        elif path == "/api/remove":
+            t = str(body.get("target") or "").strip()
+            t_clean = t.split(":", 1)[-1].lstrip("@").strip().lower()
+            items = [
+                x for x in _read_targets()
+                if x != t and x.split(":", 1)[-1].lstrip("@").strip().lower() != t_clean
+            ]
+            _write_targets(items)
+            goals = _read_goals()
+            for k in list(goals.keys()):
+                if k == t or k.split(":", 1)[-1].lstrip("@").strip().lower() == t_clean:
+                    goals.pop(k, None)
+            _write_goals(goals)
+            if _is_running():
+                web_cur = PROC_WEB
+                _stop_tik()
+                if items:
+                    _start_tik(web_cur)
+            self._send_json({"ok": True})
+        elif path == "/api/start":
+            web = str(body.get("web") or "all").strip()
+            ok, msg = _start_tik(web)
+            self._send_json({"ok": ok, "msg": msg})
+        elif path == "/api/stop":
+            ok, msg = _stop_tik()
+            self._send_json({"ok": ok, "msg": msg})
+        else:
+            self._send_json({"error": "not found"}, 404)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=int(os.getenv("PORT", "8080")))
+    ap.add_argument("--host", default="0.0.0.0")
+    opts = ap.parse_args()
+    threading.Thread(target=_goal_monitor_loop, daemon=True).start()
+    srv = ThreadingHTTPServer((opts.host, opts.port), Handler)
+    print(f"Web UI đang chạy tại http://{opts.host}:{opts.port}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        _stop_tik()
+
+
+if __name__ == "__main__":
+    main()
