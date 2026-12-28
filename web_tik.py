@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -232,20 +233,23 @@ def _read_logs(max_lines: int = 50) -> list[str]:
 
 
 def _ensure_tik_save_fields() -> None:
-    """Đảm bảo tik.py lưu thêm ready_at, phase, verify_at vào tik_state.json để web đếm ngược chuẩn."""
+    """Đảm bảo SAVE_FIELDS trong tik.py có ready_at, phase, verify_at để web đếm ngược chuẩn."""
     if not os.path.exists(TIK_SCRIPT):
         return
     try:
         with open(TIK_SCRIPT, encoding="utf-8") as f:
             txt = f.read()
-        if '"ready_at"' in txt:
+        m = re.search(r"(SAVE_FIELDS\s*=\s*\([^)]*\))", txt, re.S)
+        if not m or '"ready_at"' in m.group(1):
             return
-        updated = txt.replace('"ok",\n', '"ok",\n    "ready_at",\n    "phase",\n    "verify_at",\n', 1)
-        if updated == txt:
-            updated = txt.replace('"ok",', '"ok", "ready_at", "phase", "verify_at",', 1)
-        if updated != txt:
+        block = m.group(1)
+        new_block = block.replace('"note",', '"note",\n    "ready_at",\n    "phase",\n    "verify_at",', 1)
+        if new_block == block:
+            new_block = block.replace('"ok",', '"ok",\n    "ready_at",\n    "phase",\n    "verify_at",', 1)
+        if new_block != block:
+            txt = txt[: m.start(1)] + new_block + txt[m.end(1) :]
             with open(TIK_SCRIPT, "w", encoding="utf-8") as f:
-                f.write(updated)
+                f.write(txt)
     except Exception:
         pass
 
