@@ -231,6 +231,25 @@ def _read_logs(max_lines: int = 50) -> list[str]:
         return []
 
 
+def _ensure_tik_save_fields() -> None:
+    """Đảm bảo tik.py lưu thêm ready_at, phase, verify_at vào tik_state.json để web đếm ngược chuẩn."""
+    if not os.path.exists(TIK_SCRIPT):
+        return
+    try:
+        with open(TIK_SCRIPT, encoding="utf-8") as f:
+            txt = f.read()
+        if '"ready_at"' in txt:
+            return
+        updated = txt.replace('"ok",\n', '"ok",\n    "ready_at",\n    "phase",\n    "verify_at",\n', 1)
+        if updated == txt:
+            updated = txt.replace('"ok",', '"ok", "ready_at", "phase", "verify_at",', 1)
+        if updated != txt:
+            with open(TIK_SCRIPT, "w", encoding="utf-8") as f:
+                f.write(updated)
+    except Exception:
+        pass
+
+
 def _start_tik(web: str = "all") -> tuple[bool, str]:
     global PROC, PROC_WEB
     with PROC_LOCK:
@@ -239,6 +258,7 @@ def _start_tik(web: str = "all") -> tuple[bool, str]:
         _kill_stray_tik_processes()
         if not os.path.exists(TIK_SCRIPT):
             return False, f"Không tìm thấy {TIK_SCRIPT}"
+        _ensure_tik_save_fields()
         if not os.path.exists(LIST_FILE):
             _write_targets([])
 
@@ -322,6 +342,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="card top">
     <div class="title">★ TIKTOK BOOST SUITE — VPS WEB</div>
     <div class="row">
+      <span id="nextRunBadge" class="badge" style="background:#1e293b;color:var(--yellow);border:1px solid #334155">Chờ dữ liệu...</span>
       <span id="statusBadge" class="badge off">ĐANG DỪNG</span>
       <select id="webMode">
         <option value="all">Cả 3 web (TF + FM + LF)</option>
@@ -428,13 +449,26 @@ async function stopTool() {
   refresh();
 }
 function fmt(n) { return (n === null || n === undefined || n === '') ? '-' : Number(n).toLocaleString('vi-VN'); }
-async function refresh() {
+function fmtCd(remSec) {
+  const rem = Math.max(0, Math.floor(remSec));
+  const h = Math.floor(rem / 3600);
+  const m = Math.floor((rem % 3600) / 60);
+  const s = rem % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+let LAST_DATA = null;
+let LAST_FETCH_MS = 0;
+
+function render() {
+  const d = LAST_DATA;
+  if (!d) return;
   try {
-    const d = await api('/api/status');
     const b = document.getElementById('statusBadge');
     b.textContent = d.running ? `ĐANG CHẠY (${d.web})` : 'ĐANG DỪNG';
     b.className = 'badge ' + (d.running ? 'on' : 'off');
 
+    const nowSec = (d.server_time || (Date.now() / 1000)) + (Date.now() - LAST_FETCH_MS) / 1000;
     const tbody = document.getElementById('stateBody');
     const rbody = document.getElementById('removedBody');
     const activeRows = Object.values(d.state || {});
@@ -456,6 +490,9 @@ async function refresh() {
     const activeGroups = buildGroups(activeRows);
     let activeHtml = '';
     const overflowRemoved = {};
+    let soonestWake = null;
+    let soonestProv = '';
+    let hasSending = false;
 
     for (const [tid, grp] of Object.entries(activeGroups)) {
       const rep = grp[0];
@@ -474,28 +511,55 @@ async function refresh() {
       const matchKey = Object.keys(goals).find(k => k.toLowerCase().includes(cleanId));
       const gVal = matchKey ? (goals[matchKey] || 0) : 0;
       const gLabel = gVal > 0 ? `+${fmt(gVal)}` : 'Vĩnh viễn';
-      const notes = grp.map(x => x.note).filter(n => n && n !== '-');
-      const nowSec = Date.now() / 1000;
-      const wakeTimes = grp.map(x => Number(x.ready_at || 0)).filter(w => w > nowSec);
-      let cdTxt = '';
-      if (wakeTimes.length) {
-        const rem = Math.max(0, Math.floor(Math.min(...wakeTimes) - nowSec));
-        const h = Math.floor(rem / 3600);
-        const m = Math.floor((rem % 3600) / 60);
-        const s = rem % 60;
-        const pad = n => String(n).padStart(2, '0');
-        cdTxt = h > 0 ? `⏳ ${pad(h)}:${pad(m)}:${pad(s)}` : `⏳ ${pad(m)}:${pad(s)}`;
+
+      const stParts = [];
+      for (const x of grp) {
+        const ps = provShort(x.provider);
+        const w = Number(x.ready_at || 0);
+        if (x.phase === 'sending') {
+          hasSending = true;
+          stParts.push(`${ps} ▶Đang gửi`);
+        } else if (x.phase === 'verify' && Number(x.verify_at || 0) > nowSec) {
+          stParts.push(`${ps} ◎Đo ${fmtCd(Number(x.verify_at) - nowSec)}`);
+        } else if (w > nowSec) {
+          stParts.push(`${ps} ⏳${fmtCd(w - nowSec)}`);
+          if (soonestWake === null || w < soonestWake) {
+            soonestWake = w;
+            soonestProv = ps;
+          }
+        } else if (x.note && x.note !== '-') {
+          stParts.push(`${ps} ${x.note}`);
+        } else if (d.running) {
+          stParts.push(`${ps} ●Sẵn sàng`);
+        }
       }
-      const stTxt = cdTxt || (notes.length ? notes[0] : (totalOk > 0 ? `Đã chạy ${totalOk} lần` : 'Đang chờ'));
+      const stTxt = stParts.length ? stParts.join(' · ') : (totalOk > 0 ? `Đã chạy ${totalOk} lần` : 'Đang chờ');
       const rawKey = matchKey || name;
       activeHtml += `<tr>
         <td class="cyan" style="font-weight:700">${name} <span style="color:#9ca3af;font-weight:400;font-size:12px">(${gLabel})</span></td>
         <td class="num">${fmt(baseFl)} → <b class="cyan">${fmt(curFl)}</b></td>
         <td class="num green">${maxReal > 0 ? '+'+fmt(maxReal) : '-'}</td>
         <td class="num yellow">${apiParts}</td>
-        <td style="color:#cbd5e1">${stTxt}</td>
+        <td style="color:#cbd5e1;font-variant-numeric:tabular-nums">${stTxt}</td>
         <td class="num"><button class="btn-sm" style="background:#7f1d1d" onclick="removeTarget('${rawKey.replace(/'/g, "\\'")}')">Gỡ</button></td>
       </tr>`;
+    }
+
+    const nb = document.getElementById('nextRunBadge');
+    if (!d.running) {
+      nb.textContent = 'Đang dừng';
+      nb.style.color = 'var(--muted)';
+    } else if (hasSending) {
+      nb.textContent = 'CHẠY TIẾP: Đang gửi ngay...';
+      nb.style.color = 'var(--yellow)';
+    } else if (soonestWake !== null) {
+      const rem = soonestWake - nowSec;
+      const clock = new Date(soonestWake * 1000).toLocaleTimeString('vi-VN', {hour12:false});
+      nb.textContent = `CHẠY TIẾP: Còn ${fmtCd(rem)} (${clock} · ${soonestProv})`;
+      nb.style.color = rem <= 60 ? 'var(--green)' : 'var(--cyan)';
+    } else {
+      nb.textContent = 'CHẠY TIẾP: Sẵn sàng';
+      nb.style.color = 'var(--green)';
     }
 
     const removedGroups = Object.assign({}, buildGroups(removedRows), overflowRemoved);
@@ -536,8 +600,16 @@ async function refresh() {
     lb.scrollTop = lb.scrollHeight;
   } catch (e) {}
 }
+async function refresh() {
+  try {
+    LAST_DATA = await api('/api/status');
+    LAST_FETCH_MS = Date.now();
+    render();
+  } catch (e) {}
+}
 refresh();
-setInterval(refresh, 2500);
+setInterval(refresh, 3000);
+setInterval(render, 1000);
 </script>
 </body>
 </html>
@@ -628,6 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({
                 "running": _is_running(),
                 "web": PROC_WEB,
+                "server_time": time.time(),
                 "targets": _read_targets(),
                 "goals": _read_goals(),
                 "state": _read_state(),
