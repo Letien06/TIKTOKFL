@@ -356,6 +356,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </select>
       <button class="btn-green" onclick="startTool()">▶ Chạy</button>
       <button class="btn-red" onclick="stopTool()">■ Dừng</button>
+      <button class="btn-sm" style="background:#334155;padding:9px 10px" onclick="clearCache()">🔄 Xóa cache</button>
     </div>
   </div>
 
@@ -450,6 +451,11 @@ async function startTool() {
 }
 async function stopTool() {
   await api('/api/stop', {});
+  refresh();
+}
+async function clearCache() {
+  const res = await api('/api/clear_cache', {});
+  alert(res.msg || 'Đã xóa cache');
   refresh();
 }
 function fmt(n) { return (n === null || n === undefined || n === '') ? '-' : Number(n).toLocaleString('vi-VN'); }
@@ -955,6 +961,20 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/stop":
             ok, msg = _stop_tik()
             self._send_json({"ok": ok, "msg": msg})
+        elif path == "/api/clear_cache":
+            cache_path = os.path.join(BASE_DIR, "tik_token_cache.json")
+            try:
+                if os.path.exists(cache_path):
+                    os.remove(cache_path)
+            except OSError:
+                pass
+            if _is_running():
+                web_cur = PROC_WEB
+                _stop_tik()
+                _start_tik(web_cur)
+                self._send_json({"ok": True, "msg": "Đã xóa cache token và khởi động lại tool!"})
+            else:
+                self._send_json({"ok": True, "msg": "Đã xóa cache token!"})
         else:
             self._send_json({"error": "not found"}, 404)
 

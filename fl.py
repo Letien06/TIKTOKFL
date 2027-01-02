@@ -1542,24 +1542,181 @@ def _camo_worker_loop(q):
         if job is None:
             close_browser()
             return
-        sitekey, action, page_url, timeout, fut = job
+        kind = job[0] if isinstance(job, tuple) and len(job) >= 2 and isinstance(job[0], str) and job[0] in ("solve", "token", "api") else "solve"
+        fut = job[-1]
         try:
             if launch_error is not None:
                 raise launch_error
             if browser is None or page is None:
                 launch()
-            token = _camo_solve_on_page(browser, page, current_url, sitekey, action, page_url, timeout)
-            # cập nhật current_url nếu đã navigate
-            try:
-                current_url = page.url or page_url
-            except Exception:
-                current_url = page_url
-            if not fut.done():
-                fut.set_result((token, None))
+            if kind == "token":
+                _, page_url, timeout, _ = job
+                res, current_url = _camo_fetch_token_on_page(page, current_url, page_url, timeout)
+                if not fut.done():
+                    fut.set_result((res, None))
+            elif kind == "api":
+                _, siteurl, path, payload, method, headers, referrer, timeout, _ = job
+                res, current_url = _camo_fetch_api_on_page(
+                    page, current_url, siteurl, path, payload, method, headers, referrer, timeout
+                )
+                if not fut.done():
+                    fut.set_result((res, None))
+            else:
+                if len(job) == 6:
+                    _, sitekey, action, page_url, timeout, _ = job
+                else:
+                    sitekey, action, page_url, timeout, _ = job
+                token = _camo_solve_on_page(browser, page, current_url, sitekey, action, page_url, timeout)
+                try:
+                    current_url = page.url or page_url
+                except Exception:
+                    current_url = page_url
+                if not fut.done():
+                    fut.set_result((token, None))
         except Exception as exc:
             close_browser()
             if not fut.done():
                 fut.set_result((None, exc))
+
+
+def _camo_ensure_origin(page, current_url: str, page_url: str, timeout: float) -> str:
+    """Đảm bảo page đang ở đúng origin và chờ qua Cloudflare challenge nếu có."""
+    u = urlparse(page_url)
+    origin = f"{u.scheme}://{u.netloc}"
+    cur_origin = ""
+    if current_url:
+        cu = urlparse(current_url)
+        cur_origin = f"{cu.scheme}://{cu.netloc}"
+    if cur_origin != origin:
+        try:
+            page.goto(page_url, wait_until="domcontentloaded", timeout=min(45000, int(max(15.0, timeout) * 1000)))
+        except Exception as exc:
+            _camo_log("goto lỗi: %s — vẫn thử tiếp" % exc)
+        page.wait_for_timeout(1200)
+    # Chờ Cloudflare JS/managed challenge tự vượt nếu đang ở màn hình Just a moment...
+    cf_deadline = time.time() + min(18.0, max(8.0, float(timeout or 20.0) * 0.7))
+    while time.time() < cf_deadline:
+        try:
+            title = (page.title() or "").lower()
+        except Exception:
+            title = ""
+        if "just a moment" not in title and "attention required" not in title:
+            break
+        page.wait_for_timeout(600)
+    try:
+        return page.url or page_url
+    except Exception:
+        return page_url
+
+
+def _camo_fetch_token_on_page(page, current_url: str, page_url: str, timeout: float) -> tuple[dict, str]:
+    new_url = _camo_ensure_origin(page, current_url, page_url, timeout)
+    u = urlparse(page_url)
+    origin = f"{u.scheme}://{u.netloc}"
+    data = page.evaluate("""async () => {
+        try {
+            const r = await fetch('/api/token?scope=tools', {
+                method: 'GET',
+                credentials: 'include',
+                cache: 'no-store',
+                headers: {
+                    'accept': 'application/json, text/plain, */*',
+                    'cache-control': 'no-cache'
+                }
+            });
+            const body = await r.text();
+            return {
+                status: r.status,
+                x_human_check: r.headers.get('x-human-check') || '',
+                retry_after: r.headers.get('retry-after') || '',
+                content_type: r.headers.get('content-type') || '',
+                server: r.headers.get('server') || '',
+                body: body
+            };
+        } catch (e) {
+            return {status: 0, error: String(e)};
+        }
+    }""")
+    if not isinstance(data, dict):
+        data = {"status": 0, "error": "bad eval"}
+    cookies: dict[str, str] = {}
+    if int(data.get("status") or 0) == 200:
+        try:
+            for c in page.context.cookies([origin + "/api/token?scope=tools"]):
+                nm = str(c.get("name") or "")
+                if nm:
+                    cookies[nm] = str(c.get("value") or "")
+        except Exception:
+            cookies = {}
+    data["cookies"] = cookies
+    return data, new_url
+
+
+def _camo_fetch_api_on_page(
+    page,
+    current_url: str,
+    siteurl: str,
+    path: str,
+    payload: dict | None,
+    method: str,
+    headers: dict | None,
+    referrer: str,
+    timeout: float,
+) -> tuple[dict, str]:
+    new_url = _camo_ensure_origin(page, current_url, siteurl, timeout)
+    u = urlparse(siteurl)
+    origin = f"{u.scheme}://{u.netloc}"
+    ref = ""
+    if referrer:
+        ru = urlparse(referrer)
+        if f"{ru.scheme}://{ru.netloc}" == origin:
+            ref = referrer
+    clean_headers: dict[str, str] = {}
+    for k, v in (headers or {}).items():
+        lk = str(k).lower()
+        if lk in ("accept", "content-type", "referer", "referrer", "origin", "cookie", "host", "content-length", "connection"):
+            continue
+        if lk.startswith("sec-"):
+            continue
+        clean_headers[str(k)] = str(v)
+    clean_headers["accept"] = "application/json, text/plain, */*"
+    if payload is not None:
+        clean_headers["content-type"] = "application/json"
+    arg = {
+        "path": str(path),
+        "method": str(method or "POST").upper(),
+        "headers": clean_headers,
+        "body": json.dumps(payload) if payload is not None else None,
+        "referrer": ref,
+    }
+    data = page.evaluate("""async (cfg) => {
+        try {
+            const init = {
+                method: cfg.method,
+                credentials: 'include',
+                cache: 'no-store',
+                headers: cfg.headers
+            };
+            if (cfg.body !== null) init.body = cfg.body;
+            if (cfg.referrer) init.referrer = cfg.referrer;
+            const r = await fetch(cfg.path, init);
+            const body = await r.text();
+            return {
+                status: r.status,
+                x_human_check: r.headers.get('x-human-check') || '',
+                retry_after: r.headers.get('retry-after') || '',
+                content_type: r.headers.get('content-type') || '',
+                server: r.headers.get('server') || '',
+                cf_mitigated: r.headers.get('cf-mitigated') || '',
+                body: body
+            };
+        } catch (e) {
+            return {status: 0, error: String(e)};
+        }
+    }""", arg)
+    if not isinstance(data, dict):
+        data = {"status": 0, "error": "bad eval"}
+    return data, new_url
 
 
 def _camo_solve_on_page(browser, page, current_url, sitekey, action, page_url, timeout):
@@ -1689,6 +1846,38 @@ def _camoufox_solve_token(sitekey: str, action: str = "api", host: str = "",
     raise RuntimeError(str(last_err))
 
 
+def _camoufox_fetch_token(siteurl: str, timeout: float = 20.0) -> dict | None:
+    q = _camo_ensure_worker()
+    t = max(8.0, float(timeout or 20.0))
+    with _CAMO_LOCK:
+        fut = Future()
+        q.put(("token", siteurl, t, fut))
+        res, err = fut.result(timeout=t + 30.0)
+        if err:
+            raise err
+        return res
+
+
+def _camoufox_fetch_api(
+    siteurl: str,
+    path: str,
+    payload: dict | None = None,
+    method: str = "POST",
+    headers: dict | None = None,
+    referrer: str = "",
+    timeout: float = 20.0,
+) -> dict | None:
+    q = _camo_ensure_worker()
+    t = max(8.0, float(timeout or 20.0))
+    with _CAMO_LOCK:
+        fut = Future()
+        q.put(("api", siteurl, path, payload, method, headers or {}, referrer, t, fut))
+        res, err = fut.result(timeout=t + 30.0)
+        if err:
+            raise err
+        return res
+
+
 def _fl_dir() -> str:
     return os.environ.get("FL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "fl")
 
@@ -1796,8 +1985,10 @@ class TurnstileSolver:
         return self._local.solve(sitekey, siteurl, action, self.timeout)
 
     def fetch_token(self, siteurl: str, timeout: float | None = None) -> dict | None:
-        if not self.enabled or self.backend in ("capmonster", "camoufox"):
+        if not self.enabled or self.backend == "capmonster":
             return None
+        if self.backend == "camoufox":
+            return _camoufox_fetch_token(siteurl, float(timeout or min(self.timeout, 20.0)))
         if self.backend == "ez-service" and self.requested_mode != "auto":
             return None
         if self._local is None:
@@ -1816,8 +2007,18 @@ class TurnstileSolver:
         referrer: str = "",
         timeout: float | None = None,
     ) -> dict | None:
-        if not self.enabled or self.backend in ("capmonster", "camoufox"):
+        if not self.enabled or self.backend == "capmonster":
             return None
+        if self.backend == "camoufox":
+            return _camoufox_fetch_api(
+                siteurl,
+                path,
+                payload=payload,
+                method=method,
+                headers=headers,
+                referrer=referrer,
+                timeout=float(timeout or min(self.timeout, 20.0)),
+            )
         if self.backend == "ez-service" and self.requested_mode != "auto":
             return None
         if self._local is None:
